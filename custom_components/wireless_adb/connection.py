@@ -24,6 +24,7 @@ from adb_shell_wifi.auth.x509 import (
 )
 from adb_shell_wifi.pairing import PairingException, pair_async
 from adb_shell_wifi.transport import tls_transport_async
+from androidtv_wifi import constants as atv_constants
 from androidtv_wifi.setup_async import AndroidTVAsync
 
 from homeassistant.core import HomeAssistant
@@ -226,8 +227,54 @@ async def async_connect(
 
     if await aftv.adb_connect(log_errors=False, auth_timeout_s=AUTH_TIMEOUT_S):
         await aftv.get_device_properties()
+        _apply_google_tv_commands(aftv)
         await aftv.get_installed_apps()
     return aftv
+
+
+# --------------------------------------------------------------------------- #
+# Google TV: current app and media session state
+# --------------------------------------------------------------------------- #
+
+# androidtv-wifi finds the current app on Chromecast with Google TV by grepping
+# `dumpsys activity` for `mResumedActivity`, which newer Android releases
+# (Android 14 on Chromecast with Google TV) print as `topResumedActivity`, so
+# the current app is never found. It also parses the media session state with
+# `state=([0-9]+)`, while these releases print `state=PLAYING(3)`. Both leave
+# the media player stuck at "idle". These commands match both activity
+# names and rewrite the state to the numeric form the library expects.
+_GTV_DEFINE_CURRENT_APP = (
+    "CURRENT_APP=$(dumpsys activity a . | grep -m 1 -E "
+    "'topResumedActivity|mResumedActivity') && " + atv_constants.CMD_PARSE_CURRENT_APP
+)
+_GTV_CURRENT_APP = _GTV_DEFINE_CURRENT_APP + " && echo $CURRENT_APP"
+_GTV_CURRENT_APP_MEDIA_SESSION_STATE = (
+    _GTV_CURRENT_APP
+    + " && "
+    + atv_constants.CMD_MEDIA_SESSION_STATE
+    + r" | sed -E 's/state=[A-Z_]+\(([0-9]+)\)/state=\1/'"
+)
+# The library runs the launch command through str.format(app_id).
+_GTV_LAUNCH_APP = (
+    _GTV_DEFINE_CURRENT_APP.replace("{", "{{").replace("}", "}}")
+    + " && "
+    + atv_constants.CMD_LAUNCH_APP_CONDITION
+)
+
+
+def _apply_google_tv_commands(aftv: AndroidTVAsync) -> None:
+    """Use current-app and media-session commands that work on Google TV."""
+    props = aftv.device_properties or {}
+    if "Google" not in props.get("manufacturer", "") or "Chromecast" not in props.get(
+        "model", ""
+    ):
+        return
+    aftv.customize_command(atv_constants.CUSTOM_CURRENT_APP, _GTV_CURRENT_APP)
+    aftv.customize_command(
+        atv_constants.CUSTOM_CURRENT_APP_MEDIA_SESSION_STATE,
+        _GTV_CURRENT_APP_MEDIA_SESSION_STATE,
+    )
+    aftv.customize_command(atv_constants.CUSTOM_LAUNCH_APP, _GTV_LAUNCH_APP)
 
 
 # --------------------------------------------------------------------------- #
